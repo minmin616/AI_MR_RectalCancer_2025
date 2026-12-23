@@ -1,0 +1,343 @@
+# Figure 2d/2e: paired comparison of binary staging accuracy
+# Standalone replacement for the accuracy-comparison part of forest.R.
+# Run with forest.csv in the working directory, or pass its path:
+# Rscript Figure2_McNemar.R /path/to/forest.csv
+# Base R only for analysis; forestploter is optional for PDF plots.
+
+args <- commandArgs(trailingOnly = TRUE)
+input_file <- if (length(args) >= 1L) args[1L] else "forest.csv"
+output_dir <- if (length(args) >= 2L) args[2L] else "Figure2_McNemar_output"
+# FALSE matches the uncorrected approach; TRUE applies continuity correction.
+continuity_correction <- FALSE
+
+df <- read.csv(input_file, header = TRUE, row.names = 1,
+               stringsAsFactors = FALSE, check.names = TRUE)
+required <- c("Gender", "Age", "X654.2",
+              "pT_2", "Conventional_T_2", "Dynamic_T_2",
+              "pN_2", "Conventional_N_2", "Dynamic_N_2")
+missing_cols <- setdiff(required, names(df))
+if (length(missing_cols)) stop("Missing columns: ", paste(missing_cols, collapse = ", "))
+
+# Preserve the original coding. Stop on unexpected nonmissing values.
+recode <- function(x, codes, labels, variable) {
+  x <- trimws(as.character(x))
+  x[x == ""] <- NA_character_
+  unexpected <- setdiff(unique(x[!is.na(x)]), codes)
+  if (length(unexpected)) {
+    stop(variable, " has unexpected codes: ", paste(unexpected, collapse = ", "))
+  }
+  factor(x, levels = codes, labels = labels)
+}
+df$Gender <- recode(df$Gender, c("0", "1"), c("female", "male"), "Gender")
+df$Scopolamine <- recode(df$X654.2, c("0", "1"), c("No", "Yes"), "X654.2")
+
+# Original forest.R used Age > 63 and Age <= 63.
+age_raw <- trimws(as.character(df$Age))
+age_raw[age_raw == ""] <- NA_character_
+age_numeric <- suppressWarnings(as.numeric(age_raw))
+if (any(!is.na(age_raw) & !is.finite(age_numeric))) stop("Non-numeric ages found.")
+if (any(is.finite(age_numeric) & age_numeric != floor(age_numeric))) {
+  stop("Age contains fractional values; confirm the intended cutoff before analysis.")
+}
+df$AgeGroup <- factor(ifelse(age_numeric >= 64, ">=64", "<64"),
+                      levels = c(">=64", "<64"))
+
+# Clean staging codes but do not guess their clinical meaning (0/1 vs 1/2).
+stage_cols <- c("pT_2", "Conventional_T_2", "Dynamic_T_2",
+                "pN_2", "Conventional_N_2", "Dynamic_N_2")
+for (nm in stage_cols) {
+  df[[nm]] <- trimws(as.character(df[[nm]]))
+  df[[nm]][df[[nm]] == ""] <- NA_character_
+}
+validate_stage <- function(reference, conventional, dynamic, label) {
+  levels_ref <- sort(unique(reference[!is.na(reference)]))
+  if (length(levels_ref) != 2L) stop(label, ": reference must have exactly two categories.")
+  observed <- unique(c(conventional, dynamic))
+  unexpected <- setdiff(observed[!is.na(observed)], levels_ref)
+  if (length(unexpected)) stop(label, ": prediction codes do not match reference categories.")
+  levels_ref
+}
+T_levels <- validate_stage(df$pT_2, df$Conventional_T_2, df$Dynamic_T_2, "T")
+N_levels <- validate_stage(df$pN_2, df$Conventional_N_2, df$Dynamic_N_2, "N")
+
+# Complete paired records only, separately for T and N.
+# Convention_Correct / DynaFusion_Correct is evaluated against histopathology.
+paired_accuracy <- function(dat, reference, conventional, dynamic, stage,
+                            subgroup, levels_ref, correct = FALSE) {
+  n_input <- nrow(dat)
+  keep <- complete.cases(dat[, c(reference, conventional, dynamic)])
+  dat <- dat[keep, , drop = FALSE]
+  n <- nrow(dat)
+  if (n == 0L) stop(stage, " / ", subgroup, ": no complete paired observations.")
+  
+  ref <- dat[[reference]]
+  conv_ok <- dat[[conventional]] == ref
+  dyna_ok <- dat[[dynamic]] == ref
+  
+  a <- sum(conv_ok & dyna_ok)   # both correct
+  b <- sum(conv_ok & !dyna_ok)  # conventional correct, DynaFusion incorrect
+  c_win <- sum(!conv_ok & dyna_ok)  # conventional incorrect, DynaFusion correct
+  d <- sum(!conv_ok & !dyna_ok) # both incorrect
+  stopifnot(a + b + c_win + d == n)
+  
+  conv_count <- a + b
+  dyna_count <- a + c_win
+  conv_ci <- binom.test(conv_count, n)$conf.int
+  dyna_ci <- binom.test(dyna_count, n)$conf.int
+  
+  # Rows: Conventional incorrect/correct; columns: DynaFusion incorrect/correct.
+  paired_tab <- matrix(c(d, c_win, b, a), nrow = 2L, byrow = TRUE)
+  dimnames(paired_tab) <- list(Conventional = c("Incorrect", "Correct"),
+                               DynaFusion = c("Incorrect", "Correct"))
+  
+  discordant <- b + c_win
+  if (discordant > 0L) {
+    mc <- mcnemar.test(paired_tab, correct = correct)
+    chi2 <- unname(mc$statistic)
+    p_mc <- mc$p.value
+    p_exact <- binom.test(c_win, discordant, p = 0.5,
+                          alternative = "two.sided")$p.value
+    p_cc <- mcnemar.test(paired_tab, correct = TRUE)$p.value
+  } else {
+    # The asymptotic statistic has a zero denominator; the exact test gives P=1.
+    chi2 <- NA_real_
+    p_mc <- NA_real_
+    p_exact <- 1
+    p_cc <- NA_real_
+  }
+  
+  # Historical independent-proportions test: audit only, not primary inference.
+  if ((conv_count + dyna_count) %in% c(0L, 2L * n)) {
+    old_chi2 <- NA_real_
+    old_p <- NA_real_
+  } else {
+    old <- suppressWarnings(prop.test(c(conv_count, dyna_count), c(n, n),
+                                      correct = FALSE))
+    old_chi2 <- unname(old$statistic)
+    old_p <- old$p.value
+  }
+  
+  data.frame(
+    Stage = stage,
+    Variable = subgroup,
+    Input_count = n_input,
+    Count = n,
+    Excluded_missing = n_input - n,
+    Reference_code_1 = levels_ref[1L],
+    Reference_count_1 = sum(ref == levels_ref[1L]),
+    Reference_code_2 = levels_ref[2L],
+    Reference_count_2 = sum(ref == levels_ref[2L]),
+    Both_correct = a, Conventional_only_correct = b,
+    DynaFusion_only_correct = c_win, Both_incorrect = d,
+    Discordant_pairs = discordant,
+    Conventional_correct = conv_count,
+    Conventional_ACC = conv_count/n,
+    Conventional_CI_low = conv_ci[1L],
+    Conventional_CI_high = conv_ci[2L],
+    DynaFusion_correct = dyna_count,
+    DynaFusion_ACC = dyna_count/n,
+    DynaFusion_CI_low = dyna_ci[1L],
+    DynaFusion_CI_high = dyna_ci[2L],
+    ACC_difference = (dyna_count - conv_count)/n,
+    McNemar_chi2 = chi2,
+    P_McNemar = p_mc,
+    P_McNemar_exact = p_exact,
+    P_McNemar_continuity_corrected = p_cc,
+    Old_Pearson_chi2 = old_chi2,
+    Old_Pearson_P = old_p,
+    Sparse_discordance = discordant < 25L,
+    stringsAsFactors = FALSE
+  )
+}
+
+# Same seven rows as original Figure 2d/e.
+groups <- list(
+  female = which(df$Gender == "female"),
+  male = which(df$Gender == "male"),
+  ">=64" = which(df$AgeGroup == ">=64"),
+  "<64" = which(df$AgeGroup == "<64"),
+  No = which(df$Scopolamine == "No"),
+  Yes = which(df$Scopolamine == "Yes"),
+  Overall = seq_len(nrow(df))
+)
+
+analyze_stage <- function(stage, reference, conventional, dynamic, levels_ref) {
+  do.call(rbind, lapply(names(groups), function(g) {
+    paired_accuracy(df[groups[[g]], , drop = FALSE],
+                    reference, conventional, dynamic, stage, g,
+                    levels_ref, correct = continuity_correction)
+  }))
+}
+
+res_T <- analyze_stage("T", "pT_2", "Conventional_T_2", "Dynamic_T_2", T_levels)
+res_N <- analyze_stage("N", "pN_2", "Conventional_N_2", "Dynamic_N_2", N_levels)
+res_all <- rbind(res_T, res_N)
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+write.csv(res_T, file.path(output_dir, "Figure2d_T_McNemar.csv"), row.names = FALSE)
+write.csv(res_N, file.path(output_dir, "Figure2e_N_McNemar.csv"), row.names = FALSE)
+write.csv(res_all, file.path(output_dir, "Figure2_McNemar_audit.csv"), row.names = FALSE)
+
+plotdata <- read.csv("forest_T_1230.csv",header = TRUE,row.names = 1)
+
+library(forestploter)
+library(grid)
+library(dplyr)
+
+plotdata$"Accuracy(95% CI)" <- paste(rep(" ", 20), collapse = " ")
+
+colnames(plotdata) <- c(
+  "Variable", "Count", "pTis-pT2", "pT3-pT4",
+  "C_ACC", "C_Lower", "C_Upper",
+  "D_ACC", "D_Lower", "D_Upper",
+  "Conventional ACC", "DynaFusion ACC",
+   "P value", "Accuracy (95% CI)"
+)
+
+plotdata[, c(2, 3, 4, 11, 12, 13)][
+  is.na(plotdata[, c(2, 3, 4, 11, 12, 13)])
+] <- " "
+
+plotdata[, c(5:10)] <- apply(plotdata[, c(5:10)], 2, as.numeric)
+
+tm <- forest_theme(
+  # base_size = 10,
+  # base_family = "",
+  ci_pch = c(15, 18),
+  ci_col = c("#4575b4", "#DC143C"),
+  ci_fill = c("#4575b4", "#DC143C"),
+  ci_alpha = 0.8,
+  ci_lty = 1,
+  ci_lwd = 1,
+  ci_Theight = 0.2,
+  legend_name = "Group",
+  legend_position = "bottom",
+  legend_value = c("Conventional ", "DynaFusion "),
+  xaxis_gp = gpar(lwd = 0.6, cex = 1),
+  refline_gp = gpar(lwd = 1, lty = "dashed", col = "#4575b4"),
+  vertline_lwd = 1,
+  vertline_lty = "dashed",
+  vertline_col = "grey20",
+  summary_fill = "blue",
+  summary_col = "blue",
+  footnote_gp = gpar(fontface = "plain", col = "black")
+)
+
+plot_sub <- forest(
+  data = plotdata[, c(1, 2, 3, 4, 14, 11, 12, 13)],
+  lower = list(plotdata$C_Lower, plotdata$D_Lower),
+  upper = list(plotdata$C_Upper, plotdata$D_Upper),
+  est = list(plotdata$C_ACC, plotdata$D_ACC),
+  ci_column = 5,
+  xlim = c(0.5, 1.0),
+  ticks_at = c(0.5, 0.7, 0.9),
+  theme = tm
+)
+
+plot_sub
+
+plot_sub <- plot_sub %>%
+  edit_plot(
+    row = c(1, 4, 7, 10),
+    col = c(1),
+    gp = gpar(fontface = "bold")
+  ) %>%
+  add_border(part = c("header")) %>%
+  add_border(row = 10) %>%
+  edit_plot(
+    row = 10,
+    which = "background",
+    gp = gpar(fill = "grey")
+  )
+
+tiff(
+  file = "forest_T_1223.tiff",
+  res = 600,
+  width = 6000,
+  height = 4500
+)
+
+plot_sub
+dev.off()
+
+plotdata <- read.csv("forest_N_1230.csv",header = TRUE,row.names = 1)
+
+library(forestploter)
+library(grid)
+library(dplyr)
+
+plotdata$"Accuracy(95% CI)" <- paste(rep(" ", 20), collapse = " ")
+
+colnames(plotdata) <- c(
+  "Variable", "Count", "  pN-     ", "  pN+     ",
+  "C_ACC", "C_Lower", "C_Upper",
+  "D_ACC", "D_Lower", "D_Upper",
+  "Conventional ACC", "DynaFusion ACC",
+  "P value", "Accuracy (95% CI)"
+)
+
+plotdata[, c(2, 3, 4, 11, 12, 13)][
+  is.na(plotdata[, c(2, 3, 4, 11, 12, 13)])
+] <- " "
+
+plotdata[, c(5:10)] <- apply(plotdata[, c(5:10)], 2, as.numeric)
+
+tm <- forest_theme(
+  # base_size = 10,
+  # base_family = "",
+  ci_pch = c(15, 18),
+  ci_col = c("#4575b4", "#DC143C"),
+  ci_fill = c("#4575b4", "#DC143C"),
+  ci_alpha = 0.8,
+  ci_lty = 1,
+  ci_lwd = 1,
+  ci_Theight = 0.2,
+  legend_name = "Group",
+  legend_position = "bottom",
+  legend_value = c("Conventional ", "DynaFusion "),
+  xaxis_gp = gpar(lwd = 0.6, cex = 1),
+  refline_gp = gpar(lwd = 1, lty = "dashed", col = "#4575b4"),
+  vertline_lwd = 1,
+  vertline_lty = "dashed",
+  vertline_col = "grey20",
+  summary_fill = "blue",
+  summary_col = "blue",
+  footnote_gp = gpar(fontface = "plain", col = "black")
+)
+
+plot_sub <- forest(
+  data = plotdata[, c(1, 2, 3, 4, 14, 11, 12, 13)],
+  lower = list(plotdata$C_Lower, plotdata$D_Lower),
+  upper = list(plotdata$C_Upper, plotdata$D_Upper),
+  est = list(plotdata$C_ACC, plotdata$D_ACC),
+  ci_column = 5,
+  xlim = c(0.5, 1.0),
+  ticks_at = c(0.5, 0.7, 0.9),
+  theme = tm
+)
+
+plot_sub
+
+plot_sub <- plot_sub %>%
+  edit_plot(
+    row = c(1, 4, 7, 10),
+    col = c(1),
+    gp = gpar(fontface = "bold")
+  ) %>%
+  add_border(part = c("header")) %>%
+  add_border(row = 10) %>%
+  edit_plot(
+    row = 10,
+    which = "background",
+    gp = gpar(fill = "grey")
+  )
+
+tiff(
+  file = "forest_N_1223.tiff",
+  res = 600,
+  width = 6000,
+  height = 4500
+)
+
+plot_sub
+dev.off()
