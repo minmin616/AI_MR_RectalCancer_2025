@@ -1,0 +1,257 @@
+# Figure 2d and Figure 2e: binary T/N staging accuracy
+# 95% CI: Wilson score interval (same formula as Table S2).
+# P values: two-sided exact McNemar test (no multiplicity adjustment).
+# Input: forest(1).csv or forest.csv, with the patient-ID column first.
+# Run from RStudio with the CSV in the working directory, or:
+# Rscript Figure2d_2e_Wilson_Exact_McNemar.R "forest(1).csv" "Figure2_output"
+# Statistical calculations use base R; plotting uses forestploter.
+# If necessary, run install.packages("forestploter") once.
+
+args <- commandArgs(trailingOnly = TRUE)
+input_file <- if (length(args) >= 1L) args[1L] else {
+  if (file.exists("forest(1).csv")) "forest(1).csv" else "forest.csv"
+}
+output_dir <- if (length(args) >= 2L) args[2L] else "Figure2_output"
+if (!file.exists(input_file)) {
+  if (interactive()) input_file <- file.choose() else stop("Input CSV not found: ", input_file)
+}
+if (!file.exists(input_file)) stop("Input CSV not found: ", input_file)
+
+df <- read.csv(input_file, header = TRUE, row.names = 1,
+               stringsAsFactors = FALSE, check.names = TRUE)
+if (anyDuplicated(rownames(df))) stop("Duplicate patient IDs.")
+stage_cols <- c("pT_2", "Conventional_T_2", "Dynamic_T_2",
+                "pN_2", "Conventional_N_2", "Dynamic_N_2")
+required <- c("Gender", "Age", "X654.2", stage_cols)
+if (!all(required %in% names(df))) {
+  stop("Missing columns: ", paste(setdiff(required, names(df)), collapse = ", "))
+}
+if (nrow(df) != 224L) warning("Expected 224 Phase 1 patients; found ", nrow(df))
+# Verified coding in the supplied data: Gender 0=female, 1=male;
+# X654.2 0=no anisodamine, 1=anisodamine;
+# pT_2 0=Tis-T2, 1=T3-T4; pN_2 0=N negative, 1=N positive.
+# Do not silently omit missing or incorrectly coded records.
+for (nm in c("Gender", "X654.2", stage_cols)) {
+  x <- trimws(as.character(df[[nm]]))
+  if (anyNA(x) || !all(x %in% c("0", "1"))) {
+    stop("Missing or non-binary values in ", nm, ". Check the original data.")
+  }
+  df[[nm]] <- as.integer(x)
+}
+age <- suppressWarnings(as.numeric(as.character(df$Age)))
+if (any(!is.finite(age)) || any(age != floor(age)) || any(age < 0)) {
+  stop("Invalid or missing ages. Check the input data.")
+}
+df$Age <- age
+
+# Wilson score CI: same implementation as Table S2, without continuity correction.
+wilson <- function(k, n) {
+  if (n <= 0 || k < 0 || k > n) stop("Invalid binomial numerator/denominator.")
+  p <- k / n
+  z <- qnorm(0.975)
+  d <- 1 + z^2 / n
+  center <- (p + z^2 / (2 * n)) / d
+  half <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2)) / d
+  c(Estimate = p, Lower = max(0, center - half),
+    Upper = min(1, center + half))
+}
+
+# Paired comparison: each patient contributes one Conventional and one
+# DynaFusion correctness indicator, evaluated against histopathology.
+paired_accuracy <- function(dat, stage, subgroup) {
+  n <- nrow(dat)
+  if (n == 0L) stop("Empty subgroup: ", stage, " / ", subgroup)
+  ref <- dat[[paste0("p", stage, "_2")]]
+  conv_ok <- dat[[paste0("Conventional_", stage, "_2")]] == ref
+  dyna_ok <- dat[[paste0("Dynamic_", stage, "_2")]] == ref
+  both_correct <- sum(conv_ok & dyna_ok)
+  b <- sum(conv_ok & !dyna_ok)  # Conventional only correct
+  c_win <- sum(!conv_ok & dyna_ok) # DynaFusion only correct
+  both_incorrect <- sum(!conv_ok & !dyna_ok)
+  stopifnot(both_correct + b + c_win + both_incorrect == n)
+  nc <- both_correct + b
+  nd <- both_correct + c_win
+  ci_c <- wilson(nc, n)
+  ci_d <- wilson(nd, n)
+  discordant <- b + c_win
+  p_exact <- if (discordant == 0L) 1 else {
+    binom.test(c_win, discordant, p = 0.5,
+               alternative = "two.sided")$p.value
+  }
+  data.frame(
+    Stage = stage, Variable = subgroup, Count = n,
+    Reference_0 = sum(ref == 0L), Reference_1 = sum(ref == 1L),
+    Conventional_correct = nc, DynaFusion_correct = nd,
+    Both_correct = both_correct, Conventional_only_correct = b,
+    DynaFusion_only_correct = c_win, Both_incorrect = both_incorrect,
+    Discordant_pairs = discordant,
+    Conventional_ACC = unname(ci_c["Estimate"]),
+    Conventional_CI_low = unname(ci_c["Lower"]),
+    Conventional_CI_high = unname(ci_c["Upper"]),
+    DynaFusion_ACC = unname(ci_d["Estimate"]),
+    DynaFusion_CI_low = unname(ci_d["Lower"]),
+    DynaFusion_CI_high = unname(ci_d["Upper"]),
+    P_exact_McNemar = p_exact,
+    stringsAsFactors = FALSE
+  )
+}
+
+# Preserve original patient groups and age cutoff.
+groups <- list(
+  female = which(df$Gender == 0L),
+  male = which(df$Gender == 1L),
+  ">=64" = which(df$Age >= 64),
+  "<64" = which(df$Age < 64),
+  No = which(df$X654.2 == 0L),
+  Yes = which(df$X654.2 == 1L),
+  Overall = seq_len(nrow(df))
+)
+
+analyze_stage <- function(stage) {
+  ans <- do.call(rbind, lapply(names(groups), function(g) {
+    paired_accuracy(df[groups[[g]], , drop = FALSE], stage, g)
+  }))
+  rownames(ans) <- NULL
+  # Subgroup partitions must each add up to the complete cohort.
+  for (ii in list(1:2, 3:4, 5:6)) {
+    stopifnot(sum(ans$Count[ii]) == ans$Count[7],
+              sum(ans$Conventional_correct[ii]) == ans$Conventional_correct[7],
+              sum(ans$DynaFusion_correct[ii]) == ans$DynaFusion_correct[7])
+  }
+  ans
+}
+res_T <- analyze_stage("T")
+res_N <- analyze_stage("N")
+
+# Use full precision for all calculations; format only at final display.
+fmt_ci <- function(p, lo, hi) sprintf("%.2f (%.2f-%.2f)", p, lo, hi)
+fmt_p <- function(p) {
+  vapply(p, function(x) {
+    if (is.na(x)) return("")
+    value <- if (x < 0.001) "<0.001" else sprintf("%.3f", x)
+    stars <- if (x < 0.001) "***" else if (x < 0.01) "**" else if (x < 0.05) "*" else ""
+    if (nzchar(stars)) paste0(value, " ", stars) else value
+  }, character(1))
+}
+
+# 10 rows: Gender, female, male, Age, >=64, <64, Anisodamine, No, Yes, Overall.
+make_plot_data <- function(res) {
+  row_map <- c(NA_integer_, 1L, 2L, NA_integer_, 3L, 4L,
+               NA_integer_, 5L, 6L, 7L)
+  r <- res[row_map, , drop = FALSE]
+  head_rows <- is.na(row_map)
+  label <- c("Gender", "  female", "  male", "Age", "  >=64", "  <64",
+             "Anisodamine", "  No", "  Yes", "Overall")
+  clear_na <- function(x) ifelse(is.na(x), "", as.character(x))
+  c_text <- fmt_ci(r$Conventional_ACC, r$Conventional_CI_low, r$Conventional_CI_high)
+  d_text <- fmt_ci(r$DynaFusion_ACC, r$DynaFusion_CI_low, r$DynaFusion_CI_high)
+  c_text[head_rows] <- ""
+  d_text[head_rows] <- ""
+  count_names <- if (res$Stage[1] == "T") c("pTis-pT2", "pT3-pT4") else c("pN-", "pN+")
+  display <- data.frame(
+    Variable = label, Count = clear_na(r$Count),
+    ref0 = clear_na(r$Reference_0), ref1 = clear_na(r$Reference_1),
+    forest_space = rep(paste(rep(" ", 25), collapse = ""), nrow(r)),
+    Conventional = c_text, DynaFusion = d_text,
+    P = fmt_p(r$P_exact_McNemar),
+    check.names = FALSE, stringsAsFactors = FALSE
+  )
+  names(display) <- c("Variable", "Count", count_names, "Accuracy (95% CI)",
+                      "Conventional ACC", "DynaFusion ACC", "P value")
+  list(display = display, numeric = r)
+}
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+# Save raw-precision audit tables and exactly displayed values separately.
+# No manual intermediate position/rounding CSV is required for plotting.
+write.csv(res_T, file.path(output_dir, "Figure2d_T_full_statistics.csv"), row.names = FALSE)
+write.csv(res_N, file.path(output_dir, "Figure2e_N_full_statistics.csv"), row.names = FALSE)
+pd_T <- make_plot_data(res_T)
+pd_N <- make_plot_data(res_N)
+write.csv(pd_T$display[, -5, drop = FALSE],
+          file.path(output_dir, "Figure2d_T_display.csv"), row.names = FALSE)
+write.csv(pd_N$display[, -5, drop = FALSE],
+          file.path(output_dir, "Figure2e_N_display.csv"), row.names = FALSE)
+cat("\nFigure 2d: T staging\n")
+print(pd_T$display[, -5, drop = FALSE], row.names = FALSE)
+cat("\nFigure 2e: N staging\n")
+print(pd_N$display[, -5, drop = FALSE], row.names = FALSE)
+
+# Graphs follow the colors, marker shapes, subgroup grouping, columns and
+# overall summary-row styling of the prior forestploter script.
+# Exact-test P values do not have a corresponding Pearson chi-square column.
+if (!requireNamespace("forestploter", quietly = TRUE)) {
+  stop("CSV tables saved. Install forestploter with install.packages('forestploter'), then rerun for plots.")
+}
+
+make_forest <- function(pd) {
+  r <- pd$numeric
+  tm <- forestploter::forest_theme(
+    base_size = 11,
+    ci_pch = c(15, 18),
+    ci_col = c("#4575b4", "#DC143C"),
+    ci_fill = c("#4575b4", "#DC143C"),
+    ci_alpha = 0.8,
+    ci_lwd = 1,
+    ci_Theight = 0.2,
+    legend_name = "Group",
+    legend_position = "bottom",
+    legend_value = c("Conventional", "DynaFusion"),
+    xaxis_gp = grid::gpar(lwd = 0.6, cex = 1),
+    footnote_gp = grid::gpar(fontface = "plain", col = "black")
+  )
+  # Fixed axis includes both complete intervals (the N female lower limit
+  # is slightly below 0.50 before rounding). T and N use identical axes.
+  g <- forestploter::forest(
+    data = pd$display,
+    est = list(r$Conventional_ACC, r$DynaFusion_ACC),
+    lower = list(r$Conventional_CI_low, r$DynaFusion_CI_low),
+    upper = list(r$Conventional_CI_high, r$DynaFusion_CI_high),
+    ci_column = 5,
+    ref_line = 1,
+    xlim = c(0.45, 1.0),
+    ticks_at = c(0.5, 0.7, 0.9),
+    theme = tm
+  )
+  g <- forestploter::edit_plot(g, row = c(1, 4, 7, 10), col = 1,
+                              gp = grid::gpar(fontface = "bold"))
+  g <- forestploter::add_border(g, part = "header")
+  g <- forestploter::add_border(g, row = 10)
+  g <- forestploter::edit_plot(g, row = 10, which = "background",
+                              gp = grid::gpar(fill = "grey85"))
+  g <- forestploter::edit_plot(g, row = 10, which = "text",
+                              gp = grid::gpar(fontface = "bold"))
+  g
+}
+
+# The panels are exported separately without D/E letters, ready for insertion
+# into the original composite Figure 2. Both PDF and 600-dpi TIFF are saved.
+save_panel <- function(g, stem) {
+  # get_wh() measures the natural forest table size in inches.
+  wh <- forestploter::get_wh(g, unit = "in")
+  w <- max(as.numeric(wh[1]) + 0.35, 10)
+  h <- max(as.numeric(wh[2]) + 0.35, 4)
+  draw <- function() {
+    grid::grid.newpage()
+    grid::grid.draw(g)
+  }
+  grDevices::pdf(file.path(output_dir, paste0(stem, ".pdf")),
+                 width = w, height = h, useDingbats = FALSE)
+  tryCatch(draw(), finally = grDevices::dev.off())
+  grDevices::tiff(file.path(output_dir, paste0(stem, ".tiff")),
+                  width = w, height = h, units = "in", res = 600,
+                  compression = "lzw", bg = "white")
+  tryCatch(draw(), finally = grDevices::dev.off())
+}
+
+g_T <- make_forest(pd_T)
+g_N <- make_forest(pd_N)
+save_panel(g_T, "Figure2d_T_Wilson_Exact_McNemar")
+save_panel(g_N, "Figure2e_N_Wilson_Exact_McNemar")
+if (interactive()) {
+  grid::grid.newpage()
+  grid::grid.draw(g_T)
+  grid::grid.newpage()
+  grid::grid.draw(g_N)
+}
+cat("\nCompleted. Results saved in: ", normalizePath(output_dir), "\n", sep = "")
